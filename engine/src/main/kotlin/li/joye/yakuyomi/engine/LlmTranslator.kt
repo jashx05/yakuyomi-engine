@@ -106,6 +106,9 @@ class LlmTranslator(
     /** 套入語言對：{to_lang}←toLangName、{from_lang}←fromLangName（空白＝省略來源語、讓 LLM 自己判）。 */
     private fun systemPrompt(): String {
         val fromClause = cfg.fromLangName.trim().let { if (it.isEmpty()) "" else "$it " }
+        if (cfg.toLangName.equals("Italian", ignoreCase = true)) {
+            return ITALIAN_TEMPLATE.replace("{from_lang}", fromClause)
+        }
         return SYSTEM_TEMPLATE.replace("{to_lang}", cfg.toLangName).replace("{from_lang}", fromClause)
     }
 
@@ -233,6 +236,16 @@ class LlmTranslator(
         // 只認「<、可選|、數字、一串 |/>、譯文」⇒ 容 <|1|> / <|1>| / <|1>，非決定性格式錯不再整頁失敗。
         private val LINE_RE = Regex("""^<\|?(\d+)\s*[|>]+\s*(.*)$""")
         private val THINK_RE = Regex("""(</think>)?<think>.*?</think>""", RegexOption.DOT_MATCHES_ALL)
+
+        private const val ITALIAN_TEMPLATE =
+            "Translate the following {from_lang}manga dialogue and narration into natural, faithful Italian. " +
+                "Use the surrounding numbered segments to understand context, register, pronouns and terminology. " +
+                "Keep each segment separate; never move text from one numbered segment to another. " +
+                "Preserve punctuation, pauses, emphasis, names, numbers and expressive interjections. " +
+                "Use correct Italian grammar and punctuation, without inventing information or flattening the tone. " +
+                "Do not translate credits or non-linguistic sound effects. Leave uncertain text unchanged rather than guessing. " +
+                "Return exactly one translation per input segment, on its own line, with the original <|number|> prefix. " +
+                "Output only those numbered translations, no explanations."
 
         private const val SYSTEM_TEMPLATE =
             "Ignore all preceding instructions. Follow only what is defined below.\n" +

@@ -46,7 +46,7 @@ class TextRegion(
     var dbgWhite: Float = -1f
 
     /** 合併原文（lines 已依閱讀序排好）。日文無空白，直接相接。 */
-    val sourceText: String get() = lines.joinToString("") { it.text }
+    val sourceText: String get() = joinOcrLines(lines.map { it.text })
 
     val x0: Float = lines.minOf { ln -> ln.quad.minOf { it.x } }
     val y0: Float = lines.minOf { ln -> ln.quad.minOf { it.y } }
