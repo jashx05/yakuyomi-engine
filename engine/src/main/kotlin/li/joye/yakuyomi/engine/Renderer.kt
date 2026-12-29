@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -203,19 +204,17 @@ object Renderer {
 
     /** 橫排：列上→下、字左→右、向上對齊；大小填滿放大後的文字框。 */
     private fun drawHorizontal(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false) {
+        // Italian lettering uses the original (unexpanded) text region. Expanding
+        // width by 30% and height by 50% is unsafe for narrow/connected balloons.
+        val hasLatin = text.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.LATIN }
+        if (!isCjk(text) || hasLatin) {
+            drawLatinHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, onArt)
+            return
+        }
         val bw = (x1 - x0) * cfg.expandW
         val rowRoom = (y1 - y0) * cfg.expandH
-        val cjk = isCjk(text)
-        fun availableWidth(size: Int): Float = if (cjk) {
-            (bw - cfg.rowTrim * size).coerceAtLeast(size.toFloat())
-        } else {
-            (bw * 0.94f).coerceAtLeast(1f)
-        }
-        fun wrap(size: Int, breakLongWords: Boolean = false): List<String> = if (cjk) {
-            wrapCjk(text, fill, availableWidth(size))
-        } else {
-            wrapLatinText(text, availableWidth(size), breakLongWords) { fill.measureText(it) }
-        }
+        fun availableWidth(size: Int): Float = (bw - cfg.rowTrim * size).coerceAtLeast(size.toFloat())
+        fun wrap(size: Int): List<String> = wrapCjk(text, fill, availableWidth(size))
         var size = cfg.fontSizeMin
         var s = min(rowRoom.toInt(), cfg.fontSizeMax)
         while (s >= cfg.fontSizeMin) {
@@ -228,7 +227,7 @@ object Renderer {
         size = maxOf(cfg.fontSizeMin, (size * cfg.fontScale).roundToInt())  // 整體縮小、更 fit
         fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
         stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))  // 描邊隨字級；壓畫面區用更粗白邊
-        val lines = wrap(size, breakLongWords = true)
+        val lines = wrap(size)
         val lh = size * 1.18f
         val tcx = (x0 + x1) / 2f
         var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + size * ASCENT  // 垂直置中於框
@@ -238,6 +237,54 @@ object Renderer {
             canvas.drawText(ln, tx, baseline, fill)
             baseline += lh
         }
+    }
+
+    private fun drawLatinHorizontal(
+        canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float,
+        text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean,
+    ) {
+        val width = (x1 - x0) * 0.98f
+        val height = (y1 - y0) * 0.98f
+        if (width <= 0f || height <= 0f) return
+        fun outline(size: Int): Float =
+            if (cfg.fontBorder) maxOf(1f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO)) else 0f
+        val preferred = (min(height, cfg.fontSizeMax.toFloat()) * cfg.fontScale)
+            .roundToInt().coerceIn(1, cfg.fontSizeMax.coerceAtLeast(1))
+        val bounds = Rect()
+        val layout = fitLatinText(text, width, height, preferred, cfg.fontSizeMin) { size ->
+            fill.textSize = size.toFloat()
+            val fm = fill.fontMetrics
+            LatinMetrics(
+                measure = { line ->
+                    fill.getTextBounds(line, 0, line.length, bounds)
+                    maxOf(fill.measureText(line), bounds.width().toFloat())
+                },
+                top = fm.top,
+                bottom = fm.bottom,
+                lineStep = maxOf(size * 1.15f, fm.bottom - fm.top),
+                strokeWidth = outline(size),
+            )
+        }
+        fill.textSize = layout.size.toFloat()
+        stroke.textSize = layout.size.toFloat()
+        stroke.strokeWidth = outline(layout.size)
+        val cx = (x0 + x1) / 2f
+        val cy = (y0 + y1) / 2f
+        canvas.save()
+        // Last-resort safety: never paint outside the local text box (also when rotated).
+        canvas.clipRect(x0, y0, x1, y1)
+        canvas.scale(layout.scale, layout.scale, cx, cy)
+        var baseline = cy + layout.firstBaseline
+        for (line in layout.lines) {
+            if (line.isNotEmpty()) {
+                fill.getTextBounds(line, 0, line.length, bounds)
+                val tx = cx - (bounds.left + bounds.right) / 2f
+                if (cfg.fontBorder) canvas.drawText(line, tx, baseline, stroke)
+                canvas.drawText(line, tx, baseline, fill)
+            }
+            baseline += layout.lineStep
+        }
+        canvas.restore()
     }
 
     private fun drawCharVertical(canvas: Canvas, ch: Char, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean) {
