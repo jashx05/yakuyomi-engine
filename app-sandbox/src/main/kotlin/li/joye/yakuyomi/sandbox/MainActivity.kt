@@ -495,8 +495,7 @@ class MainActivity : AppCompatActivity() {
                 if (detPath == null || ocrPath == null) {
                     log("✗ 模型不齊（需 dbnet + ocr_48px_ctc 的 .ncnn.param/.bin）"); return@launch
                 }
-                val orient = TextOrientation.AUTO // 鎖定
-                log("▶ 去字全比較（原圖/偵測/遮罩/最佳成果 + 全去字法 boxfill·auto·AOT + 時間表）— $imgPath（需連網翻譯）")
+                log("▶ 去字全比較（原圖/偵測/遮罩/最佳成果 + 全去字法 boxfill·auto·AOT + 時間表）— $imgPath (local only; no API)")
                 val page = loadAssetBitmap(imgPath)
                 val alphabet = assets.open(ALPHABET).bufferedReader().use { it.readLines() }
                 val tf = runCatching { Typeface.createFromAsset(assets, FONT) }.getOrNull()
@@ -513,18 +512,13 @@ class MainActivity : AppCompatActivity() {
                 ocr.close()
                 val regions = Grouping.group(detection.lines)
                 val tOcr = System.currentTimeMillis() - tO0
-                val tT0 = System.currentTimeMillis()
-                val translator = LlmTranslator(BuildConfig.DEEPSEEK_API_KEY, TranslatorConfig())
-                val cht = translator.translate(regions.map { it.sourceText })
-                regions.forEachIndexed { j, r -> r.translatedText = cht.getOrElse(j) { r.sourceText } }
-                // 等效 engine TextFilter（internal 跨不過 module）：空白/純數字/譯==原 就丟（filterText 此處 null、略過 regex）
-                val kept = regions.filter { r ->
-                    val t = r.translatedText.trim()
-                    t.isNotEmpty() && !t.all { it.isDigit() } && !r.sourceText.trim().equals(t, ignoreCase = true)
-                }
-                val tTranslate = System.currentTimeMillis() - tT0
+                // Removal benchmark uses identical local OCR regions and fixed
+                // Italian labels for every method. No LLM client or API key.
+                val kept = regions.filter { it.sourceText.isNotBlank() }
+                kept.forEachIndexed { index, region -> region.translatedText = "PROVA ${index + 1}" }
+                val tTranslate = 0L
                 if (kept.isEmpty()) {
-                    log("✗ 全數過濾（無有效譯文）：${translator.lastError}｜回應=${translator.lastRaw}")
+                    log("No recognized text for local benchmark")
                     return@launch
                 }
                 log("共用前段：偵測${"%.1f".format(tDetect / 1000.0)}s OCR${"%.1f".format(tOcr / 1000.0)}s 翻譯${"%.1f".format(tTranslate / 1000.0)}s｜${detection.lines.size}行 ${regions.size}區 留${kept.size}")
@@ -534,10 +528,11 @@ class MainActivity : AppCompatActivity() {
                 val inpaintBase = resolveInpaintPath(tree) ?: run { log("✗ 缺去字模型（需 *aot*.ncnn.param）"); return@launch }
                 // 去字比較：BoxFill vs AOT-整頁（固定 768·定案）。第三元素＝tileSize。
                 val modes = listOf(
-                    Triple("快速去字", "boxfill", 768),
-                    Triple("AI 去字", "aot", 768),
+                    Triple("BoxFill", "boxfill", 768),
+                    Triple("Adaptive", "adaptive", 768),
+                    Triple("AOT-GAN", "aot", 768),
                 )
-                val renderCfg = RenderConfig(orientation = orient)
+                val renderCfg = RenderConfig(orientation = TextOrientation.HORIZONTAL)
                 val pw = page.width; val ph = page.height
                 fun pageCopy() = page.copy(Bitmap.Config.ARGB_8888, true)
 
@@ -559,11 +554,11 @@ class MainActivity : AppCompatActivity() {
                             kotlinx.coroutines.delay(100)
                         }
                     }
-                    val inp = Inpainter(inpaintBase, InpainterConfig(method = method, tileSize = tile))
                     val t0 = System.currentTimeMillis()
-                    val cleaned = inp.inpaint(page, kept, detection.textMask)
+                    val cleaned = Inpainter(inpaintBase, InpainterConfig(method = method, tileSize = tile)).use {
+                        it.inpaint(page, kept, detection.textMask)
+                    }
                     val tInpaint = System.currentTimeMillis() - t0
-                    inp.close()
                     sampler.cancel()
                     peakByMode.add(peakKb.get())
                     log("[$name] 去字${"%.1f".format(tInpaint / 1000.0)}s｜記憶體峰值 ${"%.0f".format(peakKb.get() / 1024.0)}MB")
@@ -576,7 +571,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 // 「最佳成果」＝對 AI 去字 乾淨圖貼譯文。
-                val bestIdx = modes.indexOfFirst { it.first == "AI 去字" }.takeIf { it >= 0 }
+                val bestIdx = modes.indexOfFirst { it.second == "aot" }.takeIf { it >= 0 }
                     ?: modes.lastIndex
                 val bestClean = cleanByMode[bestIdx]
                 val tR0 = System.currentTimeMillis()

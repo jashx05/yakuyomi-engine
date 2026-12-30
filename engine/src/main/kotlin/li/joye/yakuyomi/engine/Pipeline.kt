@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.util.Log
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 
 /**
@@ -19,7 +18,7 @@ sealed interface PageResult {
     data class Skipped(val reason: String, val stats: PageStats) : PageResult
 
     /** 出錯（網路/429 重試後仍失敗/例外）：保留原圖、**不標記**、之後可重試。 */
-    data class Failed(val reason: String) : PageResult
+    data class Failed(val reason: String, val stats: PageStats? = null) : PageResult
 }
 
 /**
@@ -86,6 +85,7 @@ class Pipeline(
         EngineTrace.log("pipe.detect.done lines=${lines.size}")
         val detectMs = System.currentTimeMillis() - tDet
         if (lines.isEmpty()) {
+            detection.textMask.recycle()
             return@coroutineScope PageResult.Skipped("偵測不到文字", PageStats(0, 0, 0, detectMs, 0, 0, 0, 0))
         }
 
@@ -95,14 +95,18 @@ class Pipeline(
         try {
             ocr.recognize(page, lines)
         } catch (t: Throwable) {
-            Log.e(TAG, "OCR 失敗", t); return@coroutineScope PageResult.Failed("ocr: ${t.message}")
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            EngineTrace.log("pipe.ocr.failed kind=${t.javaClass.simpleName}")
+            Log.e(TAG, "OCR 失敗", t); detection.textMask.recycle()
+            return@coroutineScope PageResult.Failed("ocr: ${t.javaClass.simpleName}")
         }
         EngineTrace.log("pipe.ocr.exit")
-        val regions = Grouping.group(lines)
+        val regions = Grouping.group(lines.filter { it.text.isNotBlank() })
         val ocrMs = System.currentTimeMillis() - tOcr
         // 去字集＝有 OCR 原文的區（空白＝疑似誤偵測，不去字、保畫面）。此集翻譯前就確定 ⇒ 去字可與翻譯並發。
         val textRegions = regions.filter { it.sourceText.isNotBlank() }
         if (textRegions.isEmpty()) {
+            detection.textMask.recycle()
             return@coroutineScope PageResult.Skipped("OCR 全空", PageStats(lines.size, regions.size, 0, detectMs, ocrMs, 0, 0, 0))
         }
 
@@ -110,11 +114,17 @@ class Pipeline(
         // §11 改：失敗區不再「保留源圖」，而是「去字後重貼 OCR 原文」(使用者拍板：重貼成本低、不需源圖狀態) ⇒ 去字與翻譯解耦。
         // 不限去字方法（boxfill/lama 皆可重疊）。boxfill(~0.5s)整段藏進翻譯(~2.7s)＝免費。
         var inpaintMs = 0L
+        // Isolate a reconstruction failure from the concurrent paid translation.
         val inpaintJob = async {
             val t0 = System.currentTimeMillis()
             EngineTrace.log("pipe.inpaint.enter regions=${textRegions.size}")
-            val r = inpainter.inpaint(page, textRegions, detection.textMask)
-            EngineTrace.log("pipe.inpaint.exit")
+            val r = try {
+                Result.success(inpainter.inpaint(page, textRegions, detection.textMask))
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                Result.failure(t)
+            }
+            EngineTrace.log("pipe.inpaint.exit ok=${r.isSuccess}")
             inpaintMs = System.currentTimeMillis() - t0
             r
         }
@@ -142,12 +152,14 @@ class Pipeline(
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "翻譯失敗", t)
-                inpaintJob.cancelAndJoin() // 翻譯掛 → 丟棄去字、留原圖（§11；native run 不可中斷，cancel 實為等它跑完再丟）
-                return@coroutineScope PageResult.Failed("translate: ${t.message}")
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                inpaintJob.await().getOrNull()?.recycle()
+                detection.textMask.recycle()
+                return@coroutineScope PageResult.Failed("translate: ${t.javaClass.simpleName}")
             }
             textRegions.forEachIndexed { j, r -> r.translatedText = cht.getOrElse(j) { r.sourceText } }
             translateMs = System.currentTimeMillis() - tTr
-            EngineTrace.log("pipe.translate.exit err=$llmError")
+            EngineTrace.log("pipe.translate.exit ok=${llmError == null} promptTokens=$promptTok completionTokens=$completionTok")
         } else {
             textRegions.forEach { it.translatedText = it.sourceText } // 無 key debug：排版原文
         }
@@ -158,14 +170,17 @@ class Pipeline(
             val aligned = textRegions.count { it.translatedText.isNotBlank() && it.translatedText != it.sourceText }
             val dbg = textRegions.take(2).joinToString(" ‖ ") { "${it.sourceText.take(8)}→${it.translatedText.take(8)}" }
             Log.w(TAG, "全數過濾 對齊$aligned/${textRegions.size} err=$llmError 回應=$llmRaw")
-            inpaintJob.cancelAndJoin()
+            inpaintJob.await().getOrNull()?.recycle()
+            detection.textMask.recycle()
             // §11 盲點修正：分辨「網路/格式軟失敗」vs「真的全不可譯」。
             // LlmTranslator 對網路/HTTP 例外是「catch + 回傳原文」（不丟例外）→ 全頁 translated==source → 落到這裡全數過濾。
             // 若一律回 Skipped(標記略過、算已處理)，網路失敗的頁會被當「已翻」、整章不變紅（正是此盲點）。改用 error 分流（per-call、不 race）：
             //  - error != null（例外〔網路/HTTP〕或部分解析）→ Failed：不標記、之後重試、整章變紅（呼叫端 drain 標 ERROR）。
             //  - error == null（LLM 正常全解析、但內容全被過濾，如整頁狀聲詞被原樣回 translated==source）→ Skipped：略過、不無限重試。
             return@coroutineScope if (llmError != null) {
-                PageResult.Failed("全數過濾(LLM 失敗 $llmError)｜回應=${llmRaw?.take(80)}")
+                PageResult.Failed("translate: incomplete or failed response",
+                    PageStats(lines.size, regions.size, 0, detectMs, ocrMs, translateMs, inpaintMs, 0,
+                        promptTokens = promptTok, completionTokens = completionTok))
             } else {
                 PageResult.Skipped(
                     "全數過濾 對齊$aligned/${textRegions.size}｜回應=$llmRaw｜$dbg",
@@ -183,15 +198,24 @@ class Pipeline(
         // 等去字完成（多半已與翻譯重疊跑完）
         EngineTrace.log("pipe.inpaint.await")
         val cleaned = try {
-            inpaintJob.await()
+            inpaintJob.await().getOrThrow()
         } catch (t: Throwable) {
-            Log.e(TAG, "去字失敗", t); return@coroutineScope PageResult.Failed("inpaint: ${t.message}")
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            EngineTrace.log("pipe.inpaint.failed kind=${t.javaClass.simpleName}")
+            detection.textMask.recycle()
+            Log.e(TAG, "去字失敗", t); return@coroutineScope PageResult.Failed("inpaint: ${t.javaClass.simpleName}",
+                PageStats(lines.size, regions.size, kept.size, detectMs, ocrMs, translateMs, inpaintMs, 0,
+                    promptTokens = promptTok, completionTokens = completionTok))
         }
 
         // 排版（全 textRegions：kept 貼譯文、失敗區貼原文）
         val tRn = System.currentTimeMillis()
         EngineTrace.log("pipe.render.enter")
-        val finalPage = Renderer.render(cleaned, textRegions, cfg.render, typeface)
+        val finalPage = try {
+            Renderer.render(cleaned, textRegions, cfg.render, typeface)
+        } finally {
+            if (cleaned !== page) cleaned.recycle()
+        }
         val renderMs = System.currentTimeMillis() - tRn
         EngineTrace.log("pipe.page.done")
 

@@ -106,14 +106,17 @@ class Ocr(
         lines: List<TextLine>,
         bicubic: Boolean = cfg.useBicubic, // 裁切縮放內插法：true=手刻 bicubic（救小假名漏讀）、false=Canvas bilinear（現行）
     ): Unit = coroutineScope {
-        if (cfg.concurrent && lines.size > 1) {
+        val outcomes = if (cfg.concurrent && lines.size > 1) {
             val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
-            lines.map { line ->
-                async(Dispatchers.Default) { sem.withPermit { recognizeOne(page, line, bicubic) } }
+            lines.mapIndexed { index, line ->
+                async(Dispatchers.Default) { sem.withPermit { recognizeSafely(page, line, bicubic, index) } }
             }.awaitAll()
         } else {
-            for (line in lines) recognizeOne(page, line, bicubic)
+            lines.mapIndexed { index, line -> recognizeSafely(page, line, bicubic, index) }
         }
+        val failed = outcomes.count { !it }
+        if (failed > 0) EngineTrace.log("ocr.lines failed=$failed total=${lines.size}")
+        check(lines.isEmpty() || failed < lines.size) { "All OCR lines failed" }
     }
 
     /**
@@ -132,21 +135,36 @@ class Ocr(
     }
 
     /** 單行 OCR：裁切→前處理→CTC→填 text。thread-safe：只寫自己的 line、JNI forward 可並發（1 緒 Net 不進全域鎖）、其餘皆 local/唯讀。 */
+    private fun recognizeSafely(page: Bitmap, line: TextLine, bicubic: Boolean, index: Int): Boolean {
+        return try {
+            recognizeOne(page, line, bicubic)
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            line.text = ""
+            EngineTrace.log("ocr.line.failed index=$index kind=${e.javaClass.simpleName}")
+            // A single malformed box cannot abort all other valid lines.
+            false
+        }
+    }
+
     private fun recognizeOne(page: Bitmap, line: TextLine, bicubic: Boolean) {
-        // ★ 先外擴、再 sortPnts：sortPnts 定的點序是 warp 要的，擴完才排才不會亂序（擴張本身不改直/橫書判定）。
+        require(line.quad.size == 4 && line.quad.all { it.x.isFinite() && it.y.isFinite() })
         val quad = if (cfg.stripPad > 0) expandQuad(line.quad, cfg.stripPad, page.width, page.height) else line.quad
         val (ordered, isV) = sortPnts(quad)
         line.direction = if (isV) "v" else "h"
-        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return
-        if (cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) {
-            strip.recycle()  // 彩色/非氣泡 SFX 類文字 → 跳過
-            return
-        }
+        // Retry only classical crop preparation, never the network translation.
+        val strip = try {
+            transformedRegion(page, ordered, isV, cfg.textHeight, bicubic)
+        } catch (e: IllegalArgumentException) {
+            if (!bicubic) throw e
+            transformedRegion(page, ordered, isV, cfg.textHeight, false)
+        } ?: throw IllegalArgumentException("Invalid OCR crop")
         try {
+            if (cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) return
             val (text, prob) = infer(stripToChw(strip))
-            if (prob >= cfg.minProb) line.text = text  // 低信心誤讀 → 丟
-        } catch (t: Throwable) {
-            Log.w(TAG, "OCR 單行失敗：${t.message}")
+            if (prob >= cfg.minProb) line.text = text
         } finally {
             strip.recycle()
         }
@@ -231,7 +249,8 @@ class Ocr(
         val p4x = (pts[3].x + pts[0].x) / 2f; val p4y = (pts[3].y + pts[0].y) / 2f
         val vLen = hypot((p2x - p1x).toDouble(), (p2y - p1y).toDouble()).toFloat()
         val hLen = hypot((p4x - p3x).toDouble(), (p4y - p3y).toDouble()).toFloat()
-        val ratio = vLen / max(hLen, 1e-6f)
+        require(vLen.isFinite() && hLen.isFinite() && vLen >= 0.5f && hLen >= 0.5f)
+        val ratio = vLen / hLen
 
         val w: Int
         val h: Int
@@ -243,6 +262,7 @@ class Ocr(
             h = max((th * ratio).roundToInt(), 2)
         }
 
+        require(w in 2..8196 && h in 2..8196 && w.toLong() * h <= 1_000_000L)
         val src = floatArrayOf(
             pts[0].x, pts[0].y, pts[1].x, pts[1].y,
             pts[2].x, pts[2].y, pts[3].x, pts[3].y,

@@ -18,7 +18,7 @@ import kotlinx.coroutines.coroutineScope
  * LaMa（整頁縮 512 必糊）與 AOT 逐格（原生解析度·CPU 太貴）皆已退役移除；GPU/Vulkan 實測算不對 AOT-GAN（見 memory ncnn-vulkan-fp16）。
  */
 class Inpainter(
-    modelPath: String,
+    private val modelPath: String,
     private val cfg: InpainterConfig = InpainterConfig(),
 ) : AutoCloseable {
 
@@ -29,14 +29,23 @@ class Inpainter(
     init {
         check(modelPath.endsWith(".param")) { "去字需 NCNN `.param` 模型（AOT-GAN）：$modelPath" }
         check(NcnnBackend.available) { "NCNN 原生庫未載入，無法去字" }
-        val bin = modelPath.removeSuffix(".param") + ".bin"
-        ncnnHandle = NcnnBackend.createNet(modelPath, bin)
-        check(ncnnHandle != 0L) { "NCNN AOT 模型載入失敗：$modelPath" }
+        if (cfg.method != "adaptive" && cfg.method != "boxfill") ensureAot()
+    }
+
+    @Synchronized
+    private fun ensureAot(): Long {
+        if (ncnnHandle == 0L) {
+            val bin = modelPath.removeSuffix(".param") + ".bin"
+            ncnnHandle = NcnnBackend.createNet(modelPath, bin)
+            check(ncnnHandle != 0L) { "NCNN AOT model unavailable" }
+        }
+        return ncnnHandle
     }
 
     suspend fun inpaint(page: Bitmap, regions: List<TextRegion>, textMask: Bitmap): Bitmap = coroutineScope {
         val w = page.width
         val h = page.height
+        if (cfg.method == "adaptive") return@coroutineScope adaptive(page, regions, textMask)
         val result = page.copy(Bitmap.Config.ARGB_8888, true)
         // seg 細筆畫遮罩 ∩ 保留區 bbox（外擴 bboxPad）再膨脹：只動筆畫、限制在翻譯過的區（SFX/未譯留原圖，§11）。
         val maskPx = buildSegMask(regions, textMask, w, h)
@@ -57,9 +66,85 @@ class Inpainter(
         regions.forEach { it.onArt = true }
         val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
-        runWholeAot(page, maskBmp, w, h)?.let { compositePixels(result, maskPx, it) }
-        maskBmp.recycle()
-        result
+        try {
+            val restored = checkNotNull(runWholeAot(page, maskBmp, w, h)) { "AOT reconstruction failed" }
+            compositePixels(result, maskPx, restored)
+            result
+        } catch (e: Throwable) {
+            result.recycle()
+            throw e
+        } finally {
+            maskBmp.recycle()
+        }
+    }
+
+    private data class Roi(val x: Int, val y: Int, val right: Int, val bottom: Int) {
+        val width get() = right - x
+        val height get() = bottom - y
+        fun overlaps(other: Roi) = x < other.right && other.x < right && y < other.bottom && other.y < bottom
+    }
+
+    private fun roi(region: TextRegion, w: Int, h: Int): Roi {
+        val pad = cfg.bboxPad.coerceAtLeast(4) + (cfg.maskDilate / 2f).roundToInt() + 4
+        val x = (region.x0.toInt() - pad).coerceIn(0, w - 1)
+        val y = (region.y0.toInt() - pad).coerceIn(0, h - 1)
+        return Roi(x, y, (region.x1.toInt() + pad).coerceIn(x + 1, w), (region.y1.toInt() + pad).coerceIn(y + 1, h))
+    }
+
+    private fun adaptive(page: Bitmap, regions: List<TextRegion>, textMask: Bitmap): Bitmap {
+        val w = page.width; val h = page.height
+        val result = page.copy(Bitmap.Config.ARGB_8888, true)
+        val started = System.nanoTime()
+        try {
+            // Thin masks for plain bubbles avoid erasing adjacent contours.
+            // Ambiguous or overlapping areas use the normal expanded AOT mask.
+            val thin = buildSegMask(regions, textMask, w, h, radius = 3)
+            val rois = regions.map { roi(it, w, h) }
+            val hard = ArrayList<TextRegion>()
+            var solid = 0
+            var gradient = 0
+            for ((index, region) in regions.withIndex()) {
+                val r = rois[index]
+                if (rois.indices.any { it != index && r.overlaps(rois[it]) } || r.width.toLong() * r.height > 2_000_000L) {
+                    hard.add(region); continue
+                }
+                val px = IntArray(r.width * r.height)
+                val mask = IntArray(px.size)
+                page.getPixels(px, 0, r.width, r.x, r.y, r.width, r.height)
+                for (y in 0 until r.height) {
+                    thin.copyInto(mask, y * r.width, (r.y + y) * w + r.x, (r.y + y) * w + r.right)
+                }
+                val plan = AdaptiveRemoval.classify(r.width, r.height, px, mask)
+                if (plan == null) {
+                    hard.add(region); continue
+                }
+                region.onArt = false
+                if (plan.mode == AdaptiveRemoval.Mode.SOLID) solid++ else gradient++
+                for (i in mask.indices) if ((mask[i] and 255) > 127) {
+                    px[i] = plan.color(i % r.width, i / r.width, r.width, r.height)
+                }
+                result.setPixels(px, 0, r.width, r.x, r.y, r.width, r.height)
+            }
+            if (hard.isNotEmpty()) {
+                hard.forEach { it.onArt = true }
+                val hardMask = buildSegMask(hard, textMask, w, h)
+                check(hardMask.any { (it and 255) > 127 }) { "No safe text mask" }
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    bmp.setPixels(hardMask, 0, w, 0, 0, w, h)
+                    // One neural inference at most, regardless of how many difficult regions.
+                    val restored = checkNotNull(synchronized(this) { runWholeAot(page, bmp, w, h) }) { "AOT reconstruction failed" }
+                    compositePixels(result, hardMask, restored)
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            EngineTrace.log("inpaint.adaptive solid=$solid gradient=$gradient aot=${hard.size} ms=${(System.nanoTime()-started)/1_000_000}")
+            return result
+        } catch (e: Throwable) {
+            result.recycle()
+            throw e
+        }
     }
 
     /**
@@ -67,7 +152,7 @@ class Inpainter(
      * boxfill 只平塗、不跑該 session → 無需暖（也不會冷撞）。併發翻多頁前先呼叫一次。
      */
     fun warmUp() {
-        if (cfg.method == "boxfill") return
+        if (cfg.method == "boxfill" || cfg.method == "adaptive") return
         val w = 64
         val h = 64
         val page = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -93,7 +178,10 @@ class Inpainter(
      * seg 細遮罩＝seg 細筆畫 ∩ 已保留區的「區域 bbox 矩形（外擴 bboxPad）」（allow），再膨脹。回傳 ARGB 像素（白＝要去字）。
      * ★ 用 bbox 矩形(非緊的文字行框)＝涵蓋漢字旁的注音假名；pad 再外擴涵蓋貼 bbox 邊界的假名（桌面 auto_diag.py 實證）。
      */
-    private fun buildSegMask(regions: List<TextRegion>, textMask: Bitmap, w: Int, h: Int): IntArray {
+    private fun buildSegMask(
+        regions: List<TextRegion>, textMask: Bitmap, w: Int, h: Int,
+        radius: Int = (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1),
+    ): IntArray {
         val pad = cfg.bboxPad
         val allow = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         Canvas(allow).apply {
@@ -109,7 +197,7 @@ class Inpainter(
         for (i in mask.indices) {
             mask[i] = if ((mask[i] and 0xFF) > 127 && (seg[i] and 0xFF) > 127) Color.WHITE else Color.BLACK
         }
-        dilate(mask, w, h, (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1))
+        dilate(mask, w, h, radius)
         return mask
     }
 
@@ -117,19 +205,26 @@ class Inpainter(
     private fun dilate(px: IntArray, w: Int, h: Int, radius: Int) {
         if (radius <= 0) return
         val tmp = IntArray(px.size)
+        fun on(p: Int) = if ((p and 255) > 127) 1 else 0
         for (y in 0 until h) {
             val row = y * w
+            var count = (0..minOf(radius, w - 1)).sumOf { on(px[row + it]) }
             for (x in 0 until w) {
-                var on = false; var k = -radius
-                while (k <= radius) { val xx = x + k; if (xx in 0 until w && (px[row + xx] and 0xFF) > 127) { on = true; break }; k++ }
-                tmp[row + x] = if (on) Color.WHITE else Color.BLACK
+                tmp[row + x] = if (count > 0) Color.WHITE else Color.BLACK
+                val remove = x - radius
+                val add = x + radius + 1
+                if (remove >= 0) count -= on(px[row + remove])
+                if (add < w) count += on(px[row + add])
             }
         }
         for (x in 0 until w) {
+            var count = (0..minOf(radius, h - 1)).sumOf { on(tmp[it * w + x]) }
             for (y in 0 until h) {
-                var on = false; var k = -radius
-                while (k <= radius) { val yy = y + k; if (yy in 0 until h && (tmp[yy * w + x] and 0xFF) > 127) { on = true; break }; k++ }
-                px[y * w + x] = if (on) Color.WHITE else Color.BLACK
+                px[y * w + x] = if (count > 0) Color.WHITE else Color.BLACK
+                val remove = y - radius
+                val add = y + radius + 1
+                if (remove >= 0) count -= on(tmp[remove * w + x])
+                if (add < h) count += on(tmp[add * w + x])
             }
         }
     }
@@ -213,7 +308,7 @@ class Inpainter(
             val imgChw = aotImageChw(imgScaled, maskScaled, t)
             val maskArr = maskArr(maskScaled, t)
             val out = FloatArray(3 * t * t)
-            val rc = NcnnBackend.inpaintAot(ncnnHandle, imgChw, maskArr, t, out)
+            val rc = NcnnBackend.inpaintAot(ensureAot(), imgChw, maskArr, t, out)
             check(rc == 0) { "NCNN AOT 推論失敗 rc=$rc" }
             val resScaled = aotArrToBitmap(out, t)
             val resWin = Bitmap.createScaledBitmap(resScaled, w, h, true)

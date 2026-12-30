@@ -37,6 +37,7 @@ object Yakuyomi {
         apiKey: String?,
         config: EngineConfig = EngineConfig(),
         typeface: Typeface? = null,
+        memo: TranslationMemo? = null,
     ): TranslationEngine {
         // 三顆模型（偵測／OCR／去字）全 NCNN（產品 arm64、NCNN 必在；ORT 已整個從引擎拔除、LaMa 退役）。
         check(NcnnBackend.available) { "NCNN 原生庫未載入（arm64 應可用）" }
@@ -47,7 +48,7 @@ object Yakuyomi {
         // 去字兩門別（boxfill/aot）皆用同一顆 NCNN AOT 模型（boxfill 只平塗不跑它、但仍要載得起來）。
         EngineTrace.log("create.inpainter")
         val inpainter = Inpainter(models.aotInpainterNcnn ?: error("需 NCNN AOT 去字模型（.param）"), config.inpainter)
-        val translator = apiKey?.takeIf { it.isNotBlank() }?.let { LlmTranslator(it, config.translator) }
+        val translator = apiKey?.takeIf { it.isNotBlank() }?.let { LlmTranslator(it, config.translator, memo = memo) }
         EngineTrace.log("create.done")
         return Pipeline(detector, ocr, translator, inpainter, config, typeface)
     }

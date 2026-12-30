@@ -28,6 +28,7 @@ class LlmTranslator(
     private val apiKey: String,
     private val cfg: TranslatorConfig = TranslatorConfig(),
     private val postProcess: ((String) -> String)? = null,
+    private val memo: TranslationMemo? = null,
 ) : Translator {
 
     private val client = OkHttpClient.Builder()
@@ -64,17 +65,43 @@ class LlmTranslator(
      */
     suspend fun translateDetailed(queries: List<String>): TranslateResult {
         if (queries.isEmpty()) return TranslateResult(emptyList())
+        val messages = buildMessages(queries)
+        // The entire ordered prompt (including all surrounding segments), model
+        // and provider settings determine identity. No credentials in the cache.
+        val memoKey = if (memo != null && postProcess == null) {
+            val identity = listOf("llm-memo-v1", cfg.provider, cfg.apiBase,
+                LlmProviders.migrateModel(cfg.provider, cfg.model), cfg.temperature.toString(),
+                cfg.thinking.toString(), messages.toString()).joinToString("\u0000")
+            java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+        } else null
+        if (memoKey != null) {
+            val cached = try { memo?.get(memoKey) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { null }
+            if (cached != null && cached.size == queries.size && cached.all { it.isNotBlank() }) {
+                EngineTrace.log("llm.memo.hit segments=${queries.size}")
+                return TranslateResult(cached, Usage(0, 0))
+            }
+            EngineTrace.log("llm.memo.miss segments=${queries.size}")
+        }
         return try {
-            val (raw, usage) = request(buildMessages(queries))
+            val (raw, usage) = request(messages)
             val parsed = parse(raw)
-            val error = if (parsed.size < queries.size) "解析${parsed.size}/${queries.size}" else null
+            val complete = queries.indices.all { !parsed[it + 1].isNullOrBlank() } && parsed.size == queries.size
+            val error = if (!complete) "parse incomplete ${parsed.size}/${queries.size}" else null
             val translations = queries.mapIndexed { i, q ->
                 val tr = parsed[i + 1]?.takeIf { it.isNotBlank() }
                 if (tr != null) (postProcess?.invoke(tr) ?: tr) else q
             }
+            // Persist the successful text before graphic rendering (which may fail).
+            if (memoKey != null && complete) {
+                try { memo?.put(memoKey, translations) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { EngineTrace.log("llm.memo.write_failed") }
+            }
             TranslateResult(translations, usage, error, raw.take(220))
         } catch (t: Throwable) {
-            Log.e(TAG, "翻譯失敗，整批保留原文：${t.message}", t)
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            Log.e(TAG, "translation request failed", t)
             TranslateResult(queries, null, "${t.javaClass.simpleName}: ${t.message}", null)
         }
     }
